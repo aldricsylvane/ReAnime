@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Re:ANIME — Streaming Provider Demo for Tsuzuku</title>
+    <meta name="description" content="Working demo of Re:Anime streaming provider with AES-256-CBC and WASM decryption for Tsuzuku / Nani-Me2">
+    <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- HLS.js CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.8/dist/hls.min.js"></script>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="ambient-glow glow-1"></div>
+    <div class="ambient-glow glow-2"></div>
+
+    <div class="app-shell">
+        <!-- TOP NAV -->
+        <header class="navbar">
+            <div class="nav-brand">
+                <div class="logo-icon">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                    </svg>
+                </div>
+                <div class="brand-titles">
+                    <span class="brand-name">Re:<span>ANIME</span></span>
+                    <span class="brand-badge">Provider Lab Demo</span>
+                </div>
+            </div>
+
+            <div class="search-container">
+                <div class="search-input-wrapper">
+                    <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="11" cy="11" r="8"></circle>
+                        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                    </svg>
+                    <input type="text" id="searchInput" placeholder="Search anime (e.g. Frieren, Black Clover, Solo Leveling)..." autocomplete="off">
+                    <button id="searchClearBtn" class="clear-btn" style="display:none;">&times;</button>
+                </div>
+                <div id="searchResults" class="search-results-dropdown" style="display: none;"></div>
+            </div>
+
+            <div class="nav-actions">
+                <div class="status-indicator">
+                    <span class="status-dot"></span>
+                    <span class="status-label">Engine v2.1 Active</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- QUICK PICKS BAR -->
+        <div class="quick-picks-bar">
+            <span class="quick-title">Quick Picks:</span>
+            <div class="quick-tags" id="quickPicks">
+                <button class="tag-btn active" data-query="Frieren: Beyond Journey’s End">Frieren</button>
+                <button class="tag-btn" data-query="Black Clover">Black Clover</button>
+                <button class="tag-btn" data-query="Solo Leveling">Solo Leveling</button>
+                <button class="tag-btn" data-query="Bleach: Thousand-Year Blood War">Bleach: TYBW</button>
+                <button class="tag-btn" data-query="Attack on Titan">Attack on Titan</button>
+                <button class="tag-btn" data-query="Jujutsu Kaisen">Jujutsu Kaisen</button>
+            </div>
+        </div>
+
+        <!-- MAIN WORKSPACE -->
+        <main class="main-layout">
+            <!-- LEFT: VIDEO STAGE & CURRENT ANIME HEADER -->
+            <section class="stage-section">
+                <!-- VIDEO PLAYER CARD -->
+                <div class="player-wrapper">
+                    <div class="player-container" id="playerContainer">
+                        <video id="videoPlayer" playsinline crossorigin="anonymous"></video>
+                        
+                        <!-- Video Overlays -->
+                        <div id="playerLoading" class="player-overlay" style="display:none;">
+                            <div class="spinner"></div>
+                            <div id="playerLoadingText" class="loading-status">Decrypting Stream...</div>
+                        </div>
+
+                        <!-- Skip Buttons -->
+                        <div class="chapter-skip-container">
+                            <button id="skipIntroBtn" class="skip-btn" style="display: none;">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                                    <polygon points="5 4 15 12 5 20 5 4"></polygon>
+                                    <line x1="19" y1="5" x2="19" y2="19" stroke="currentColor" stroke-width="2.5"></line>
+                                </svg>
+                                <span>Skip Intro</span>
+                            </button>
+                            <button id="skipOutroBtn" class="skip-btn" style="display: none;">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                                    <polygon points="5 4 15 12 5 20 5 4"></polygon>
+                                    <line x1="19" y1="5" x2="19" y2="19" stroke="currentColor" stroke-width="2.5"></line>
+                                </svg>
+                                <span>Skip Outro</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Custom Player Controls Strip -->
+                    <div class="player-controls-strip">
+                        <div class="active-stream-info">
+                            <h3 id="currentPlayingTitle">Select an episode to begin playing</h3>
+                            <p id="currentPlayingSubtitle">Awaiting selection...</p>
+                        </div>
+                        <div class="stream-selectors">
+                            <!-- Server selection -->
+                            <div class="select-group">
+                                <label>Server:</label>
+                                <select id="serverSelect">
+                                    <option value="hd1-sub">HD-1 (Sub)</option>
+                                    <option value="hd1-dub">HD-1 (Dub)</option>
+                                    <option value="hd2-sub">HD-2 (Sub)</option>
+                                    <option value="hd2-dub">HD-2 (Dub)</option>
+                                </select>
+                            </div>
+                            <!-- Quality selection -->
+                            <div class="select-group">
+                                <label>Quality:</label>
+                                <select id="qualitySelect">
+                                    <option value="auto">Auto (1080p)</option>
+                                </select>
+                            </div>
+                            <!-- Audio track selection -->
+                            <div class="select-group">
+                                <label>Audio:</label>
+                                <select id="audioSelect">
+                                    <option value="native">Native (Japanese)</option>
+                                    <option value="english">English Dub</option>
+                                </select>
+                            </div>
+                            <!-- Subtitle selection -->
+                            <div class="select-group">
+                                <label>Subtitles:</label>
+                                <select id="subtitleSelect">
+                                    <option value="off">Off</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ANIME INFO BANNER -->
+                <div id="animeInfoCard" class="anime-info-card">
+                    <div class="anime-poster-wrapper">
+                        <img id="animePoster" src="" alt="Poster" class="anime-poster">
+                    </div>
+                    <div class="anime-meta-details">
+                        <div class="anime-tags-row" id="animeTagsRow"></div>
+                        <h1 id="animeTitle" class="anime-title">Loading...</h1>
+                        <h4 id="animeNativeTitle" class="anime-native-title"></h4>
+                        <p id="animeDescription" class="anime-description"></p>
+                        
+                        <div class="external-ids-bar" id="externalIdsBar">
+                            <!-- Populated dynamically with MAL, AniList, Kitsu, AniDB badges -->
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- RIGHT: EPISODE PICKER & DECRYPTION INSPECTOR TABS -->
+            <aside class="sidebar-section">
+                <!-- TABS HEADER -->
+                <div class="sidebar-tabs">
+                    <button class="sidebar-tab active" data-tab="episodes">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                            <rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect>
+                            <polyline points="17 2 12 7 7 2"></polyline>
+                        </svg>
+                        <span>Episodes (<span id="episodesCount">0</span>)</span>
+                    </button>
+                    <button class="sidebar-tab" data-tab="debugger">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                        </svg>
+                        <span>Decryption Inspector</span>
+                    </button>
+                </div>
+
+                <!-- TAB 1: EPISODES LIST -->
+                <div id="episodesTab" class="tab-content active">
+                    <div class="episode-filter-bar">
+                        <div class="filter-pills">
+                            <button class="pill-btn active" data-filter="all">All</button>
+                            <button class="pill-btn" data-filter="canon">Canon</button>
+                            <button class="pill-btn" data-filter="filler">Filler</button>
+                        </div>
+                        <input type="text" id="epSearchInput" class="ep-search" placeholder="Ep #...">
+                    </div>
+
+                    <div id="episodesList" class="episodes-scroll-list">
+                        <div class="empty-state">Loading episodes...</div>
+                    </div>
+                </div>
+
+                <!-- TAB 2: DECRYPTION INSPECTOR -->
+                <div id="debuggerTab" class="tab-content">
+                    <div class="debug-inspector-panel">
+                        <div class="debug-header">
+                            <h4>Flixcloud Decryption Breakdown</h4>
+                            <span class="badge badge-purple">Real-Time Proof</span>
+                        </div>
+                        <p class="debug-desc">Live state of the reverse-engineered AES-256-CBC, WASM, and playlist de-scrambling process for this episode:</p>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">Embed URL:</span>
+                            <div class="code-copy-row">
+                                <code id="dbgEmbedUrl" class="inline-code">None</code>
+                            </div>
+                        </div>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">Obfuscation Seed:</span>
+                            <div class="code-copy-row">
+                                <code id="dbgSeed" class="inline-code highlight">None</code>
+                            </div>
+                        </div>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">WASM Synthesized Playlist Key (__pk):</span>
+                            <div class="code-copy-row">
+                                <code id="dbgPk" class="inline-code highlight-green">None</code>
+                                <button class="copy-btn" onclick="copyText('dbgPk')">Copy</button>
+                            </div>
+                        </div>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">Decrypted Master HLS Stream:</span>
+                            <div class="code-copy-row">
+                                <code id="dbgStreamUrl" class="inline-code highlight-cyan">None</code>
+                                <button class="copy-btn" onclick="copyText('dbgStreamUrl')">Copy</button>
+                            </div>
+                        </div>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">Intro / Outro Timings:</span>
+                            <div class="code-copy-row">
+                                <code id="dbgChapters" class="inline-code">None</code>
+                            </div>
+                        </div>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">Subtitles Available:</span>
+                            <div class="code-copy-row">
+                                <code id="dbgSubtitles" class="inline-code">None</code>
+                            </div>
+                        </div>
+
+                        <div class="debug-field-box">
+                            <span class="field-label">Extraction Logs:</span>
+                            <pre id="dbgLogs" class="logs-console">Waiting for episode load...</pre>
+                        </div>
+                    </div>
+                </div>
+            </aside>
+        </main>
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast" style="display: none;"></div>
+
+    <script src="app.js"></script>
+</body>
+</html>

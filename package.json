@@ -1,0 +1,26 @@
+{
+  "name": "reanime-stream-extractor",
+  "version": "1.0.0",
+  "description": "Full reverse-engineered stream extractor, decryption pipeline, and demo player for Re:Anime and Flixcloud",
+  "type": "module",
+  "main": "extractor.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node server.mjs",
+    "test:search": "node -e 'import(\"./extractor.mjs\").then(m => m.searchAnime(\"frieren\")).then(r => console.log(\"Search Test OK, items found:\", r.results?.length))'"
+  },
+  "keywords": [
+    "reanime",
+    "flixcloud",
+    "hls",
+    "wasm",
+    "stream-extractor",
+    "anime",
+    "aes-decryptor"
+  ],
+  "author": "Syha-01",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
