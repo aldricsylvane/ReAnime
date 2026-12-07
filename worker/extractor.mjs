@@ -5,7 +5,6 @@ const FLIXCLOUD_SITE = 'https://flixcloud.cc';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36';
 
-// Cloudflare-compatible replacement for Syha's Node.js fetchUrl().
 export async function fetchUrl(url, options = {}) {
   const response = await fetch(url, {
     method: options.method || 'GET',
@@ -35,9 +34,11 @@ function base64ToUint8(value) {
 
 function uint8ToBase64(bytes) {
   let binary = '';
+
   for (let i = 0; i < bytes.length; i += 8192) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
   }
+
   return btoa(binary);
 }
 
@@ -79,15 +80,22 @@ async function deriveFields(seed) {
 
 function extractFromContainer(obfData, fields) {
   const container = obfData[fields.containerName];
-  if (!container) throw new Error('Flixcloud container not found');
+
+  if (!container) {
+    throw new Error('Flixcloud container not found');
+  }
 
   const arr = container[fields.arrayName];
+
   if (!Array.isArray(arr) || !arr.length) {
     throw new Error('Flixcloud encryption array not found');
   }
 
   const obj = arr[0][fields.objectName];
-  if (!obj) throw new Error('Flixcloud encryption object not found');
+
+  if (!obj) {
+    throw new Error('Flixcloud encryption object not found');
+  }
 
   const frag1_b64 = obj[fields.keyField];
   const iv_b64 = obj[fields.ivField];
@@ -99,13 +107,12 @@ function extractFromContainer(obfData, fields) {
   return { frag1_b64, iv_b64 };
 }
 
-// Safe parser for the JavaScript object-literal data embedded by SvelteKit.
-// This replaces eval() from Syha's original extractor.
+// Safe parser replacing eval() from the original extractor.
 function parseObjectLiteral(source) {
   let i = 0;
 
   function skip() {
-    while (/\s/.test(source[i] || '') || source[i] === ',') i++;
+    while (/\s/.test(source[i] || '')) i++;
   }
 
   function string() {
@@ -153,7 +160,9 @@ function parseObjectLiteral(source) {
   }
 
   function value(depth = 0) {
-    if (depth > 80) throw new Error('Payload nesting too deep');
+    if (depth > 80) {
+      throw new Error('Payload nesting too deep');
+    }
 
     skip();
     const c = source[i];
@@ -231,10 +240,11 @@ function parseObjectLiteral(source) {
 
     if (word === 'true') return true;
     if (word === 'false') return false;
-    if (word === 'null') return null;
-    if (word === 'undefined') return null;
+    if (word === 'null' || word === 'undefined') return null;
 
-    if (/^-?\d+(\.\d+)?$/.test(word)) return Number(word);
+    if (/^-?\d+(\.\d+)?$/.test(word)) {
+      return Number(word);
+    }
 
     throw new Error(`Unsupported payload value: ${word}`);
   }
@@ -267,7 +277,9 @@ async function executeWasm(
   const exports = instance.exports;
   const memory = exports.memory;
 
-  if (!memory) throw new Error('WASM memory export missing');
+  if (!memory) {
+    throw new Error('WASM memory export missing');
+  }
 
   const len = frag1Bytes.length;
   const offset1 = 1000;
@@ -292,11 +304,13 @@ async function executeWasm(
   exports._r(offset1, offset2, offset3, offsetOut, len);
 
   const derivedB = new Uint8Array(len);
+
   derivedB.set(
     new Uint8Array(memory.buffer).subarray(offsetOut, offsetOut + len)
   );
 
   const pkOffset = exports._c();
+
   const pkBytes = new Uint8Array(memory.buffer).slice(
     pkOffset,
     pkOffset + 32
@@ -395,6 +409,10 @@ export async function resolveFlixEmbed(embedUrl) {
     headers: { Referer: `${REANIME_SITE}/` },
   });
 
+  if (embedRes.status >= 400) {
+    throw new Error(`Flixcloud embed failed: ${embedRes.status}`);
+  }
+
   const payload = extractSveltePayload(embedRes.text());
   const nData = payload.data;
 
@@ -407,7 +425,11 @@ export async function resolveFlixEmbed(embedUrl) {
   }
 
   const fields = await deriveFields(seed);
-  const { frag1_b64, iv_b64 } = extractFromContainer(obfData, fields);
+
+  const { frag1_b64, iv_b64 } = extractFromContainer(
+    obfData,
+    fields
+  );
 
   const keyFrag2 = nData[fields.keyFrag2Field];
   const token = nData[fields.tokenField];
@@ -431,7 +453,9 @@ export async function resolveFlixEmbed(embedUrl) {
   );
 
   if (tokenRes.status !== 200) {
-    throw new Error(`Flixcloud token exchange failed: ${tokenRes.status}`);
+    throw new Error(
+      `Flixcloud token exchange failed: ${tokenRes.status}`
+    );
   }
 
   const tokenData = tokenRes.json();
@@ -479,7 +503,10 @@ export async function resolveFlixEmbed(embedUrl) {
     mixed[d] ^= seed.charCodeAt(d % seed.length);
   }
 
-  const finalKeyDigest = await crypto.subtle.digest('SHA-256', mixed);
+  const finalKeyDigest = await crypto.subtle.digest(
+    'SHA-256',
+    mixed
+  );
 
   const aesKey = await crypto.subtle.importKey(
     'raw',
