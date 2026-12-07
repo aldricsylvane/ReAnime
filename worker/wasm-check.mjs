@@ -1,7 +1,7 @@
 
 const MAX_REDIRECTS = 5;
 
-class WasmReader {
+class Reader {
   constructor(bytes) {
     this.bytes = bytes;
     this.offset = 0;
@@ -11,7 +11,6 @@ class WasmReader {
     if (this.offset >= this.bytes.length) {
       throw new Error('Unexpected end of WASM data');
     }
-
     return this.bytes[this.offset++];
   }
 
@@ -21,19 +20,15 @@ class WasmReader {
 
     while (shift < 35) {
       const value = this.byte();
-      result |= (value & 0x7f) << shift;
-
-      if ((value & 0x80) === 0) {
-        return result >>> 0;
-      }
-
+      result |= (value & 127) << shift;
+      if (!(value & 128)) return result >>> 0;
       shift += 7;
     }
 
     throw new Error('Invalid WASM integer');
   }
 
-  bytesOf(length) {
+  take(length) {
     if (
       !Number.isSafeInteger(length) ||
       length < 0 ||
@@ -52,12 +47,17 @@ class WasmReader {
   }
 
   name() {
-    const length = this.u32();
-    return new TextDecoder().decode(this.bytesOf(length));
+    return new TextDecoder().decode(this.take(this.u32()));
   }
 
-  done() {
-    return this.offset >= this.bytes.length;
+  vector(callback) {
+    const count = this.u32();
+
+    if (count > 10000) {
+      throw new Error('WASM vector too large');
+    }
+
+    return Array.from({ length: count }, () => callback(this));
   }
 }
 
@@ -71,27 +71,11 @@ const VALUE_TYPES = {
   0x6f: 'externref',
 };
 
-function readLimits(reader) {
+function limits(reader) {
   const flags = reader.u32();
-  const minimum = reader.u32();
-  const maximum = flags & 1 ? reader.u32() : null;
-
-  return { minimum, maximum, flags };
-}
-
-function readVector(reader, callback) {
-  const count = reader.u32();
-  const values = [];
-
-  if (count > 10000) {
-    throw new Error('WASM vector is too large');
-  }
-
-  for (let i = 0; i < count; i++) {
-    values.push(callback(reader));
-  }
-
-  return values;
+  const min = reader.u32();
+  const max = flags & 1 ? reader.u32() : null;
+  return { min, max, flags };
 }
 
 function parseWasm(bytes) {
@@ -102,13 +86,10 @@ function parseWasm(bytes) {
     bytes[2] !== 115 ||
     bytes[3] !== 109
   ) {
-    throw new Error('Invalid WASM magic bytes');
+    throw new Error('Invalid WASM binary');
   }
 
-  const version = Array.from(bytes.slice(4, 8));
-
-  const reader = new WasmReader(bytes.slice(8));
-
+  const reader = new Reader(bytes.slice(8));
   const sections = [];
   const types = [];
   const imports = [];
@@ -116,144 +97,140 @@ function parseWasm(bytes) {
   const exports = [];
   const codeBodies = [];
 
-  while (!reader.done()) {
+  while (reader.offset < reader.bytes.length) {
     const id = reader.byte();
     const size = reader.u32();
-    const sectionBytes = reader.bytesOf(size);
-    const section = new WasmReader(sectionBytes);
+    const data = reader.take(size);
+    const section = new Reader(data);
 
-    sections.push({
+    const names = {
+      0: 'custom',
+      1: 'type',
+      2: 'import',
+      3: 'function',
+      4: 'table',
+      5: 'memory',
+      6: 'global',
+      7: 'export',
+      8: 'start',
+      9: 'element',
+      10: 'code',
+      11: 'data',
+      12: 'data-count',
+      13: 'tag',
+    };
+
+    const entry = {
       id,
-      name: ({
-        0: 'custom',
-        1: 'type',
-        2: 'import',
-        3: 'function',
-        4: 'table',
-        5: 'memory',
-        6: 'global',
-        7: 'export',
-        8: 'start',
-        9: 'element',
-        10: 'code',
-        11: 'data',
-        12: 'data-count',
-        13: 'tag',
-      })[id] || 'unknown',
+      name: names[id] || 'unknown',
       bytes: size,
-    });
+    };
 
-    if (id === 1) {
-      types.push(
-        ...readVector(section, (r) => {
-          const form = r.byte();
+    sections.push(entry);
 
-          if (form !== 0x60) {
-            throw new Error('Unsupported WASM type form');
+    try {
+      if (id === 1) {
+        types.push(...section.vector((r) => {
+          if (r.byte() !== 0x60) {
+            throw new Error('Unsupported function type');
           }
 
-          const params = readVector(
-            r,
-            (reader) =>
-              VALUE_TYPES[reader.byte()] || 'unknown'
-          );
-
-          const results = readVector(
-            r,
-            (reader) =>
-              VALUE_TYPES[reader.byte()] || 'unknown'
-          );
-
-          return { params, results };
-        })
-      );
-    }
-
-    if (id === 2) {
-      imports.push(
-        ...readVector(section, (r) => {
+          return {
+            params: r.vector(
+              (reader) =>
+                VALUE_TYPES[reader.byte()] || 'unknown'
+            ),
+            results: r.vector(
+              (reader) =>
+                VALUE_TYPES[reader.byte()] || 'unknown'
+            ),
+          };
+        }));
+      } else if (id === 2) {
+        imports.push(...section.vector((r) => {
           const module = r.name();
           const name = r.name();
           const kind = r.byte();
 
-          let descriptor;
-
           if (kind === 0) {
-            descriptor = {
+            return {
+              module,
+              name,
               type: 'function',
               typeIndex: r.u32(),
             };
-          } else if (kind === 1) {
+          }
+
+          if (kind === 1) {
             const elementType =
               VALUE_TYPES[r.byte()] || 'unknown';
-
-            descriptor = {
+            return {
+              module,
+              name,
               type: 'table',
               elementType,
-              limits: readLimits(r),
+              limits: limits(r),
             };
-          } else if (kind === 2) {
-            descriptor = {
+          }
+
+          if (kind === 2) {
+            return {
+              module,
+              name,
               type: 'memory',
-              limits: readLimits(r),
+              limits: limits(r),
             };
-          } else if (kind === 3) {
-            descriptor = {
+          }
+
+          if (kind === 3) {
+            return {
+              module,
+              name,
               type: 'global',
               valueType:
                 VALUE_TYPES[r.byte()] || 'unknown',
               mutable: r.byte() !== 0,
             };
-          } else if (kind === 4) {
-            descriptor = {
+          }
+
+          if (kind === 4) {
+            return {
+              module,
+              name,
               type: 'tag',
               attribute: r.byte(),
               typeIndex: r.u32(),
             };
-          } else {
-            throw new Error('Unknown WASM import kind');
           }
 
-          return { module, name, ...descriptor };
-        })
-      );
-    }
-
-    if (id === 3) {
-      functionTypes.push(
-        ...readVector(section, (r) => r.u32())
-      );
-    }
-
-    if (id === 7) {
-      exports.push(
-        ...readVector(section, (r) => ({
+          throw new Error('Unknown import kind');
+        }));
+      } else if (id === 3) {
+        functionTypes.push(
+          ...section.vector((r) => r.u32())
+        );
+      } else if (id === 7) {
+        exports.push(...section.vector((r) => ({
           name: r.name(),
           kind: r.byte(),
           index: r.u32(),
-        }))
-      );
-    }
+        })));
+      } else if (id === 10) {
+        codeBodies.push(...section.vector((r) => {
+          const body = new Reader(r.take(r.u32()));
 
-    if (id === 10) {
-      codeBodies.push(
-        ...readVector(section, (r) => {
-          const bodySize = r.u32();
-          const bodyBytes = r.bytesOf(bodySize);
-          const body = new WasmReader(bodyBytes);
-
-          const locals = readVector(body, (reader) => ({
+          const locals = body.vector((reader) => ({
             count: reader.u32(),
             type:
               VALUE_TYPES[reader.byte()] || 'unknown',
           }));
 
-          const instructions = body.bytesOf(
-            bodyBytes.length - body.offset
+          const instructions = body.take(
+            body.bytes.length - body.offset
           );
 
           return {
-            bodyBytes: bodySize,
+            bodyBytes: body.bytes.length,
             locals,
             instructionBytes: instructions.length,
             opcodesHex: Array.from(instructions)
@@ -262,14 +239,12 @@ function parseWasm(bytes) {
               )
               .join(' '),
           };
-        })
-      );
-    }
+        }));
+      }
 
-    if (!section.done()) {
-      throw new Error(
-        `WASM section ${id} was not fully parsed`
-      );
+      entry.parsed = true;
+    } catch (error) {
+      entry.parseError = error.message;
     }
   }
 
@@ -277,50 +252,41 @@ function parseWasm(bytes) {
     (item) => item.type === 'function'
   );
 
-  const describedImports = imports.map((item) => {
-    if (item.type !== 'function') return item;
-
-    return {
-      ...item,
-      signature: types[item.typeIndex] || null,
-    };
-  });
-
-  const describedExports = exports.map((item) => {
-    let typeIndex = null;
-
-    if (item.kind === 0) {
-      if (item.index < importedFunctions.length) {
-        typeIndex =
-          importedFunctions[item.index].typeIndex;
-      } else {
-        typeIndex =
-          functionTypes[
-            item.index - importedFunctions.length
-          ];
-      }
-    }
-
-    return {
-      ...item,
-      kindName:
-        ['function', 'table', 'memory', 'global', 'tag'][
-          item.kind
-        ] || 'unknown',
-      typeIndex,
-      signature:
-        typeIndex === null
-          ? null
-          : types[typeIndex] || null,
-    };
-  });
-
   return {
-    version,
     sections,
     types,
-    imports: describedImports,
-    exports: describedExports,
+    imports: imports.map((item) => ({
+      ...item,
+      signature:
+        item.type === 'function'
+          ? types[item.typeIndex] || null
+          : undefined,
+    })),
+    exports: exports.map((item) => {
+      let typeIndex = null;
+
+      if (item.kind === 0) {
+        typeIndex =
+          item.index < importedFunctions.length
+            ? importedFunctions[item.index].typeIndex
+            : functionTypes[
+                item.index - importedFunctions.length
+              ];
+      }
+
+      return {
+        ...item,
+        kindName:
+          ['function', 'table', 'memory', 'global', 'tag'][
+            item.kind
+          ] || 'unknown',
+        typeIndex,
+        signature:
+          typeIndex === null
+            ? null
+            : types[typeIndex] || null,
+      };
+    }),
     functionCount: functionTypes.length,
     codeBodies,
   };
