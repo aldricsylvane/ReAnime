@@ -44,7 +44,7 @@ function safeUrl(value) {
     url.password ||
     !url.hostname
   ) {
-    throw new Error('Only public HTTPS URLs are allowed');
+    throw new Error('Only HTTPS URLs are allowed');
   }
 
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -85,14 +85,10 @@ async function safeFetch(input, options = {}) {
       signal: AbortSignal.timeout(20000),
     });
 
-    if (
-      [301, 302, 303, 307, 308].includes(response.status)
-    ) {
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get('Location');
 
-      if (!location) {
-        return response;
-      }
+      if (!location) return response;
 
       if (i === MAX_REDIRECTS) {
         throw new Error('Too many upstream redirects');
@@ -121,9 +117,7 @@ function absoluteApiUrl(request, path, params = {}) {
 }
 
 function proxyUrl(request, target) {
-  return absoluteApiUrl(request, '/api/proxy', {
-    url: target,
-  });
+  return absoluteApiUrl(request, '/api/proxy', { url: target });
 }
 
 function playlistUrl(request, target, pk) {
@@ -149,17 +143,17 @@ function rewritePlaylist(playlist, baseUrl, request, pk) {
 
       if (!trimmed) return line;
 
-      // Rewrite URI attributes used by keys, maps, alternate audio,
-      // subtitles, and I-frame playlists.
+      // Rewrite URI attributes, including nested playlists.
       if (trimmed.startsWith('#') && /URI="([^"]+)"/i.test(trimmed)) {
-        return trimmed.replace(
-          /URI="([^"]+)"/gi,
-          (_match, uri) => {
-            const absolute = new URL(uri, baseUrl).toString();
+        return trimmed.replace(/URI="([^"]+)"/gi, (_match, uri) => {
+          const absolute = new URL(uri, baseUrl).toString();
 
-            return `URI="${proxyUrl(request, absolute)}"`;
+          if (isPlaylistUrl(absolute)) {
+            return `URI="${playlistUrl(request, absolute, pk)}"`;
           }
-        );
+
+          return `URI="${proxyUrl(request, absolute)}"`;
+        });
       }
 
       if (trimmed.startsWith('#')) return line;
@@ -204,10 +198,7 @@ async function handle(request) {
   const isHead = request.method === 'HEAD';
 
   if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: CORS,
-    });
+    return new Response(null, { status: 204, headers: CORS });
   }
 
   if (!['GET', 'HEAD'].includes(request.method)) {
@@ -215,19 +206,17 @@ async function handle(request) {
   }
 
   if (path === '/health') {
-    return json({
-      ok: true,
-      service: 'reanimes-worker',
-    });
+    return json({ ok: true, service: 'reanimes-worker' });
   }
 
   if (path === '/api/search') {
-    return json(
-      await searchAnime(
-        q.get('q') || '',
-        Math.max(1, Number(q.get('page') || 1))
-      )
-    );
+    const page = Number(q.get('page') || 1);
+
+    if (!Number.isSafeInteger(page) || page < 1) {
+      return json({ error: 'Invalid page number' }, 400);
+    }
+
+    return json(await searchAnime(q.get('q') || '', page));
   }
 
   if (path.startsWith('/api/anime/')) {
@@ -351,17 +340,12 @@ async function handle(request) {
 
     const range = request.headers.get('Range');
 
-    if (range) {
-      headers.set('Range', range);
-    }
+    if (range) headers.set('Range', range);
 
-    const upstream = await safeFetch(
-      safeUrl(target).toString(),
-      {
-        method: request.method,
-        headers,
-      }
-    );
+    const upstream = await safeFetch(safeUrl(target).toString(), {
+      method: request.method,
+      headers,
+    });
 
     const responseHeaders = new Headers(CORS);
 
@@ -376,9 +360,7 @@ async function handle(request) {
     ]) {
       const value = upstream.headers.get(key);
 
-      if (value) {
-        responseHeaders.set(key, value);
-      }
+      if (value) responseHeaders.set(key, value);
     }
 
     return new Response(isHead ? null : upstream.body, {
@@ -394,10 +376,14 @@ async function handle(request) {
       return json({ error: 'Missing subtitle URL' }, 400);
     }
 
-    const upstream = await safeFetch(
-      safeUrl(target).toString()
-    );
+    if (/\.ass(?:$|[?#])|\.ssa(?:$|[?#])/i.test(target)) {
+      return json(
+        { error: 'ASS/SSA subtitles are not supported yet' },
+        415
+      );
+    }
 
+    const upstream = await safeFetch(safeUrl(target).toString());
     const bytes = await readLimited(
       upstream,
       MAX_SUBTITLE_BYTES,
@@ -418,7 +404,10 @@ async function handle(request) {
     }
 
     if (!subtitle.trimStart().startsWith('WEBVTT')) {
-      subtitle = 'WEBVTT\n\n' + subtitle;
+      return json(
+        { error: 'Subtitle is not valid WebVTT or SRT' },
+        415
+      );
     }
 
     return new Response(isHead ? null : subtitle, {
