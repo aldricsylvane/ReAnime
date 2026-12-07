@@ -459,6 +459,13 @@ function executeInstructions(instructions, frame) {
         break;
       }
 
+      case 0x6b: {
+        const b = pop();
+        const a = pop();
+        stack.push((a - b) | 0);
+        break;
+      }
+
       case 0x6c: {
         const b = pop();
         const a = pop();
