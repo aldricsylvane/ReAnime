@@ -59,6 +59,24 @@ class Reader {
 
     return Array.from({ length: count }, () => callback(this));
   }
+
+  hex(bytes) {
+    return Array.from(bytes)
+      .map(byte => byte.toString(16).padStart(2, '0'))
+      .join(' ');
+  }
+
+  expression() {
+    const start = this.offset;
+
+    while (this.offset < this.bytes.length) {
+      if (this.byte() === 0x0b) {
+        return this.bytes.slice(start, this.offset);
+      }
+    }
+
+    throw new Error('Unterminated WASM expression');
+  }
 }
 
 const VALUE_TYPES = {
@@ -96,29 +114,31 @@ function parseWasm(bytes) {
   const functionTypes = [];
   const exports = [];
   const codeBodies = [];
+  const globals = [];
+  const dataSegments = [];
+
+  const names = {
+    0: 'custom',
+    1: 'type',
+    2: 'import',
+    3: 'function',
+    4: 'table',
+    5: 'memory',
+    6: 'global',
+    7: 'export',
+    8: 'start',
+    9: 'element',
+    10: 'code',
+    11: 'data',
+    12: 'data-count',
+    13: 'tag',
+  };
 
   while (reader.offset < reader.bytes.length) {
     const id = reader.byte();
     const size = reader.u32();
     const data = reader.take(size);
     const section = new Reader(data);
-
-    const names = {
-      0: 'custom',
-      1: 'type',
-      2: 'import',
-      3: 'function',
-      4: 'table',
-      5: 'memory',
-      6: 'global',
-      7: 'export',
-      8: 'start',
-      9: 'element',
-      10: 'code',
-      11: 'data',
-      12: 'data-count',
-      13: 'tag',
-    };
 
     const entry = {
       id,
@@ -130,24 +150,22 @@ function parseWasm(bytes) {
 
     try {
       if (id === 1) {
-        types.push(...section.vector((r) => {
+        types.push(...section.vector(r => {
           if (r.byte() !== 0x60) {
             throw new Error('Unsupported function type');
           }
 
           return {
             params: r.vector(
-              (reader) =>
-                VALUE_TYPES[reader.byte()] || 'unknown'
+              reader => VALUE_TYPES[reader.byte()] || 'unknown'
             ),
             results: r.vector(
-              (reader) =>
-                VALUE_TYPES[reader.byte()] || 'unknown'
+              reader => VALUE_TYPES[reader.byte()] || 'unknown'
             ),
           };
         }));
       } else if (id === 2) {
-        imports.push(...section.vector((r) => {
+        imports.push(...section.vector(r => {
           const module = r.name();
           const name = r.name();
           const kind = r.byte();
@@ -162,13 +180,12 @@ function parseWasm(bytes) {
           }
 
           if (kind === 1) {
-            const elementType =
-              VALUE_TYPES[r.byte()] || 'unknown';
             return {
               module,
               name,
               type: 'table',
-              elementType,
+              elementType:
+                VALUE_TYPES[r.byte()] || 'unknown',
               limits: limits(r),
             };
           }
@@ -207,19 +224,32 @@ function parseWasm(bytes) {
         }));
       } else if (id === 3) {
         functionTypes.push(
-          ...section.vector((r) => r.u32())
+          ...section.vector(r => r.u32())
         );
+      } else if (id === 6) {
+        globals.push(...section.vector(r => {
+          const valueType =
+            VALUE_TYPES[r.byte()] || 'unknown';
+          const mutable = r.byte() !== 0;
+          const init = r.expression();
+
+          return {
+            valueType,
+            mutable,
+            initializerHex: r.hex(init),
+          };
+        }));
       } else if (id === 7) {
-        exports.push(...section.vector((r) => ({
+        exports.push(...section.vector(r => ({
           name: r.name(),
           kind: r.byte(),
           index: r.u32(),
         })));
       } else if (id === 10) {
-        codeBodies.push(...section.vector((r) => {
+        codeBodies.push(...section.vector(r => {
           const body = new Reader(r.take(r.u32()));
 
-          const locals = body.vector((reader) => ({
+          const locals = body.vector(reader => ({
             count: reader.u32(),
             type:
               VALUE_TYPES[reader.byte()] || 'unknown',
@@ -233,11 +263,34 @@ function parseWasm(bytes) {
             bodyBytes: body.bytes.length,
             locals,
             instructionBytes: instructions.length,
-            opcodesHex: Array.from(instructions)
-              .map((byte) =>
-                byte.toString(16).padStart(2, '0')
-              )
-              .join(' '),
+            opcodesHex: body.hex(instructions),
+          };
+        }));
+      } else if (id === 11) {
+        dataSegments.push(...section.vector(r => {
+          const flags = r.u32();
+          let memoryIndex = 0;
+          let offsetExpression = null;
+
+          if (flags === 0) {
+            offsetExpression = r.expression();
+          } else if (flags === 2) {
+            memoryIndex = r.u32();
+            offsetExpression = r.expression();
+          } else if (flags !== 1) {
+            throw new Error('Unsupported data segment flags');
+          }
+
+          const segmentBytes = r.take(r.u32());
+
+          return {
+            flags,
+            memoryIndex,
+            offsetExpressionHex: offsetExpression
+              ? r.hex(offsetExpression)
+              : null,
+            byteLength: segmentBytes.length,
+            dataHex: r.hex(segmentBytes),
           };
         }));
       }
@@ -249,20 +302,20 @@ function parseWasm(bytes) {
   }
 
   const importedFunctions = imports.filter(
-    (item) => item.type === 'function'
+    item => item.type === 'function'
   );
 
   return {
     sections,
     types,
-    imports: imports.map((item) => ({
+    imports: imports.map(item => ({
       ...item,
       signature:
         item.type === 'function'
           ? types[item.typeIndex] || null
           : undefined,
     })),
-    exports: exports.map((item) => {
+    exports: exports.map(item => {
       let typeIndex = null;
 
       if (item.kind === 0) {
@@ -287,8 +340,10 @@ function parseWasm(bytes) {
             : types[typeIndex] || null,
       };
     }),
+    globals,
     functionCount: functionTypes.length,
     codeBodies,
+    dataSegments,
   };
 }
 
@@ -370,7 +425,7 @@ export async function inspectFlixWasm(embedUrl) {
 
   const binary = Uint8Array.from(
     atob(payload),
-    (character) => character.charCodeAt(0)
+    character => character.charCodeAt(0)
   );
 
   const digest = await crypto.subtle.digest(
@@ -379,7 +434,7 @@ export async function inspectFlixWasm(embedUrl) {
   );
 
   const sha256 = Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .map(byte => byte.toString(16).padStart(2, '0'))
     .join('');
 
   return {
