@@ -169,6 +169,7 @@ function parseModule(base64) {
     types: [],
     functionTypes: [],
     exports: {},
+    memoryExport: null,
     bodies: [],
     globals: [],
     data: [],
@@ -248,6 +249,8 @@ function parseModule(base64) {
       for (const entry of entries) {
         if (entry.kind === 0) {
           module.exports[entry.name] = entry.index;
+        } else if (entry.kind === 2) {
+          module.memoryExport = entry.index;
         }
       }
     } else if (id === 10) {
@@ -303,12 +306,13 @@ function parseModule(base64) {
         };
       });
     }
+
+    if (section.offset !== section.bytes.length) {
+      throw new Error(`Invalid WASM section ${id}`);
+    }
   }
 
-  if (
-    !module.exports.memory &&
-    module.exports.memory !== 0
-  ) {
+  if (module.memoryExport !== 0) {
     throw new Error('WASM memory export missing');
   }
 
