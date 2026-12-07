@@ -1,4 +1,6 @@
 
+import { runFlixWasm } from './wasm-runtime.mjs';
+
 const REANIME_SITE = 'https://reanime.to';
 const FLIXCLOUD_SITE = 'https://flixcloud.cc';
 
@@ -206,7 +208,6 @@ function extractFromContainer(obfData, fields) {
   return { frag1_b64, iv_b64 };
 }
 
-// Safe parser replacing eval() from the original extractor.
 function parseObjectLiteral(source) {
   let i = 0;
 
@@ -430,99 +431,6 @@ function extractSveltePayload(html) {
   return parseObjectLiteral(match[1]);
 }
 
-async function executeWasm(
-  wPayloadBase64,
-  frag1Bytes,
-  frag2Bytes,
-  frag3Bytes,
-  seedHexPrefix
-) {
-  const wasmBytes = base64ToUint8(wPayloadBase64);
-
-  const { instance } = await WebAssembly.instantiate(
-    wasmBytes,
-    {}
-  );
-
-  const exports = instance.exports;
-  const memory = exports.memory;
-
-  if (
-    !memory ||
-    typeof exports._s !== 'function' ||
-    typeof exports._r !== 'function' ||
-    typeof exports._c !== 'function'
-  ) {
-    throw new Error('Flixcloud WASM exports are incomplete');
-  }
-
-  if (
-    frag1Bytes.length !== frag2Bytes.length ||
-    frag1Bytes.length !== frag3Bytes.length
-  ) {
-    throw new Error('Flixcloud key fragments have different lengths');
-  }
-
-  const len = frag1Bytes.length;
-
-  if (!len || len > 65536) {
-    throw new Error('Invalid Flixcloud key fragment length');
-  }
-
-  const offset1 = 1000;
-  const offset2 = offset1 + len;
-  const offset3 = offset2 + len;
-  const offsetOut = offset3 + len;
-  const required = offsetOut + len;
-
-  if (memory.buffer.byteLength < required) {
-    memory.grow(
-      Math.ceil(
-        (required - memory.buffer.byteLength) / 65536
-      )
-    );
-  }
-
-  const memView = new Uint8Array(memory.buffer);
-
-  memView.set(frag1Bytes, offset1);
-  memView.set(frag2Bytes, offset2);
-  memView.set(frag3Bytes, offset3);
-
-  exports._s(seedHexPrefix);
-  exports._r(offset1, offset2, offset3, offsetOut, len);
-
-  const derivedB = new Uint8Array(len);
-
-  derivedB.set(
-    new Uint8Array(memory.buffer).subarray(
-      offsetOut,
-      offsetOut + len
-    )
-  );
-
-  const pkOffset = exports._c();
-
-  if (
-    !Number.isInteger(pkOffset) ||
-    pkOffset < 0 ||
-    pkOffset + 32 > memory.buffer.byteLength
-  ) {
-    throw new Error('Invalid Flixcloud playlist key offset');
-  }
-
-  const pkBytes = new Uint8Array(memory.buffer).slice(
-    pkOffset,
-    pkOffset + 32
-  );
-
-  return {
-    derivedB,
-    pkBase64: uint8ToBase64(pkBytes),
-    pkBytes,
-  };
-}
-
 export function descramblePlaylist(
   encryptedTextOrBuffer,
   pkBase64
@@ -711,7 +619,7 @@ export async function resolveFlixEmbed(embedUrl) {
     throw new Error('Incomplete Flixcloud token response');
   }
 
-  const { derivedB, pkBase64 } = await executeWasm(
+  const { derivedB, pkBase64 } = runFlixWasm(
     wPayload,
     base64ToUint8(frag1_b64),
     base64ToUint8(keyFrag2),
