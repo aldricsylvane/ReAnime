@@ -5,44 +5,209 @@ import {
   getAnimeEpisodes,
   getFlixServers,
   resolveFlixEmbed,
-  fetchUrl,
   descramblePlaylist,
 } from './extractor.mjs';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, OPTIONS, HEAD',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Range',
-  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+  'Access-Control-Expose-Headers':
+    'Content-Length, Content-Range, Accept-Ranges',
 };
+
+const MAX_REDIRECTS = 5;
+const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+const MAX_SUBTITLE_BYTES = 2 * 1024 * 1024;
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8' },
+    headers: {
+      ...CORS,
+      'Content-Type': 'application/json; charset=utf-8',
+    },
   });
 
 function safeUrl(value) {
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password) {
-    throw new Error('Only HTTPS URLs are allowed');
+  let url;
+
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('Invalid URL');
   }
+
   if (
-    ['localhost', '127.0.0.1', '::1'].includes(url.hostname) ||
-    /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(url.hostname)
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    !url.hostname
+  ) {
+    throw new Error('Only public HTTPS URLs are allowed');
+  }
+
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '::1' ||
+    host === '::' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^0\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
   ) {
     throw new Error('Private network URLs are not allowed');
   }
+
   return url;
+}
+
+async function safeFetch(input, options = {}) {
+  let current = safeUrl(input);
+  const method = options.method || 'GET';
+  const headers = new Headers(options.headers || {});
+
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    const response = await fetch(current.toString(), {
+      method,
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20000),
+    });
+
+    if (
+      [301, 302, 303, 307, 308].includes(response.status)
+    ) {
+      const location = response.headers.get('Location');
+
+      if (!location) {
+        return response;
+      }
+
+      if (i === MAX_REDIRECTS) {
+        throw new Error('Too many upstream redirects');
+      }
+
+      current = safeUrl(new URL(location, current).toString());
+      continue;
+    }
+
+    return response;
+  }
+
+  throw new Error('Unable to fetch upstream URL');
+}
+
+function absoluteApiUrl(request, path, params = {}) {
+  const result = new URL(path, request.url);
+
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) {
+      result.searchParams.set(key, String(value));
+    }
+  }
+
+  return result.toString();
+}
+
+function proxyUrl(request, target) {
+  return absoluteApiUrl(request, '/api/proxy', {
+    url: target,
+  });
+}
+
+function playlistUrl(request, target, pk) {
+  return absoluteApiUrl(request, '/api/m3u8', {
+    url: target,
+    pk,
+  });
+}
+
+function isPlaylistUrl(value) {
+  try {
+    return /\.m3u8?$/i.test(new URL(value).pathname);
+  } catch {
+    return /\.m3u8?([?#]|$)/i.test(value);
+  }
+}
+
+function rewritePlaylist(playlist, baseUrl, request, pk) {
+  return playlist
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+
+      if (!trimmed) return line;
+
+      // Rewrite URI attributes used by keys, maps, alternate audio,
+      // subtitles, and I-frame playlists.
+      if (trimmed.startsWith('#') && /URI="([^"]+)"/i.test(trimmed)) {
+        return trimmed.replace(
+          /URI="([^"]+)"/gi,
+          (_match, uri) => {
+            const absolute = new URL(uri, baseUrl).toString();
+
+            return `URI="${proxyUrl(request, absolute)}"`;
+          }
+        );
+      }
+
+      if (trimmed.startsWith('#')) return line;
+
+      const absolute = new URL(trimmed, baseUrl).toString();
+
+      if (isPlaylistUrl(absolute)) {
+        return playlistUrl(request, absolute, pk);
+      }
+
+      return proxyUrl(request, absolute);
+    })
+    .join('\n');
+}
+
+async function readLimited(response, maxBytes, label) {
+  if (!response.ok) {
+    throw new Error(`${label} request failed: ${response.status}`);
+  }
+
+  const declaredLength = Number(
+    response.headers.get('Content-Length') || 0
+  );
+
+  if (declaredLength > maxBytes) {
+    throw new Error(`${label} is too large`);
+  }
+
+  const buffer = await response.arrayBuffer();
+
+  if (buffer.byteLength > maxBytes) {
+    throw new Error(`${label} is too large`);
+  }
+
+  return new Uint8Array(buffer);
 }
 
 async function handle(request) {
   const url = new URL(request.url);
   const path = url.pathname;
   const q = url.searchParams;
+  const isHead = request.method === 'HEAD';
 
   if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS });
+    return new Response(null, {
+      status: 204,
+      headers: CORS,
+    });
   }
 
   if (!['GET', 'HEAD'].includes(request.method)) {
@@ -50,77 +215,120 @@ async function handle(request) {
   }
 
   if (path === '/health') {
-    return json({ ok: true, service: 'reanimes-worker' });
+    return json({
+      ok: true,
+      service: 'reanimes-worker',
+    });
   }
 
   if (path === '/api/search') {
-    return json(await searchAnime(q.get('q') || '', Number(q.get('page') || 1)));
+    return json(
+      await searchAnime(
+        q.get('q') || '',
+        Math.max(1, Number(q.get('page') || 1))
+      )
+    );
   }
 
   if (path.startsWith('/api/anime/')) {
-    return json(await getAnimeDetail(decodeURIComponent(path.slice(11))));
+    const slug = decodeURIComponent(path.slice('/api/anime/'.length));
+    return json(await getAnimeDetail(slug));
   }
 
   if (path.startsWith('/api/episodes/')) {
-    return json(await getAnimeEpisodes(decodeURIComponent(path.slice(14))));
+    const slug = decodeURIComponent(
+      path.slice('/api/episodes/'.length)
+    );
+
+    return json(await getAnimeEpisodes(slug));
   }
 
   if (path.startsWith('/api/servers/')) {
-    const [id, ep] = path.slice(13).split('/').map(Number);
-    if (!Number.isFinite(id) || !Number.isFinite(ep)) {
+    const parts = path.slice('/api/servers/'.length).split('/');
+
+    if (parts.length !== 2) {
+      return json({ error: 'Invalid server request' }, 400);
+    }
+
+    const id = Number(parts[0]);
+    const episode = Number(parts[1]);
+
+    if (
+      !Number.isSafeInteger(id) ||
+      !Number.isFinite(episode) ||
+      id <= 0 ||
+      episode <= 0
+    ) {
       return json({ error: 'Invalid ID or episode' }, 400);
     }
-    return json(await getFlixServers(id, ep));
+
+    return json(await getFlixServers(id, episode));
   }
 
   if (path === '/api/resolve') {
     const embed = q.get('embed');
-    if (!embed) return json({ error: 'Missing embed URL' }, 400);
+
+    if (!embed) {
+      return json({ error: 'Missing embed URL' }, 400);
+    }
 
     const result = await resolveFlixEmbed(embed);
+    const streamUrl = safeUrl(result.streamUrl).toString();
 
     return json({
       success: true,
       ...result,
-      hlsProxyUrl: `/api/m3u8?url=${encodeURIComponent(result.streamUrl)}&pk=${encodeURIComponent(result.playlistKey)}`,
+      streamUrl,
+      hlsProxyUrl: playlistUrl(
+        request,
+        streamUrl,
+        result.playlistKey
+      ),
     });
   }
 
   if (path === '/api/m3u8') {
     const target = q.get('url');
     const pk = q.get('pk');
-    if (!target || !pk) return json({ error: 'Missing URL or key' }, 400);
 
-    const targetUrl = safeUrl(target);
-    const upstream = await fetchUrl(targetUrl.toString());
-    let playlist = upstream.text();
-
-    if (!playlist.startsWith('#EXTM3U')) {
-      playlist = descramblePlaylist(upstream.buffer, pk);
+    if (!target || !pk) {
+      return json({ error: 'Missing URL or key' }, 400);
     }
 
-    playlist = playlist.split(/\r?\n/).map(line => {
-      const value = line.trim();
-      if (!value) return line;
+    const targetUrl = safeUrl(target);
 
-      if (value.startsWith('#EXT-X-KEY:') && value.includes('URI=')) {
-        return value.replace(/URI="([^"]+)"/, (_, uri) =>
-          `URI="/api/proxy?url=${encodeURIComponent(new URL(uri, targetUrl).toString())}"`
-        );
-      }
+    const upstream = await safeFetch(targetUrl.toString(), {
+      headers: {
+        Referer: 'https://flixcloud.cc/',
+        Origin: 'https://flixcloud.cc',
+      },
+    });
 
-      if (value.startsWith('#')) return line;
+    const bytes = await readLimited(
+      upstream,
+      MAX_PLAYLIST_BYTES,
+      'Playlist'
+    );
 
-      const resolved = new URL(value, targetUrl).toString();
+    let playlist = new TextDecoder().decode(bytes);
 
-      if (resolved.includes('.m3u8')) {
-        return `/api/m3u8?url=${encodeURIComponent(resolved)}&pk=${encodeURIComponent(pk)}`;
-      }
+    if (!playlist.trimStart().startsWith('#EXTM3U')) {
+      playlist = descramblePlaylist(bytes, pk);
+    }
 
-      return `/api/proxy?url=${encodeURIComponent(resolved)}`;
-    }).join('\n');
+    if (!playlist.trimStart().startsWith('#EXTM3U')) {
+      throw new Error('Invalid HLS playlist');
+    }
 
-    return new Response(request.method === 'HEAD' ? null : playlist, {
+    const rewritten = rewritePlaylist(
+      playlist,
+      targetUrl,
+      request,
+      pk
+    );
+
+    return new Response(isHead ? null : rewritten, {
+      status: 200,
       headers: {
         ...CORS,
         'Content-Type': 'application/vnd.apple.mpegurl',
@@ -131,35 +339,49 @@ async function handle(request) {
 
   if (path === '/api/proxy') {
     const target = q.get('url');
-    if (!target) return json({ error: 'Missing URL' }, 400);
 
-    const targetUrl = safeUrl(target);
+    if (!target) {
+      return json({ error: 'Missing URL' }, 400);
+    }
+
     const headers = new Headers({
       Referer: 'https://flixcloud.cc/',
       Origin: 'https://flixcloud.cc',
     });
 
     const range = request.headers.get('Range');
-    if (range) headers.set('Range', range);
 
-    const upstream = await fetch(targetUrl.toString(), {
-      headers,
-      redirect: 'follow',
-    });
+    if (range) {
+      headers.set('Range', range);
+    }
+
+    const upstream = await safeFetch(
+      safeUrl(target).toString(),
+      {
+        method: request.method,
+        headers,
+      }
+    );
 
     const responseHeaders = new Headers(CORS);
 
     for (const key of [
-      'content-type',
-      'content-length',
-      'content-range',
-      'accept-ranges',
+      'Content-Type',
+      'Content-Length',
+      'Content-Range',
+      'Accept-Ranges',
+      'Cache-Control',
+      'Last-Modified',
+      'ETag',
     ]) {
       const value = upstream.headers.get(key);
-      if (value) responseHeaders.set(key, value);
+
+      if (value) {
+        responseHeaders.set(key, value);
+      }
     }
 
-    return new Response(request.method === 'HEAD' ? null : upstream.body, {
+    return new Response(isHead ? null : upstream.body, {
       status: upstream.status,
       headers: responseHeaders,
     });
@@ -167,20 +389,45 @@ async function handle(request) {
 
   if (path === '/api/subtitles') {
     const target = q.get('url');
-    if (!target) return json({ error: 'Missing subtitle URL' }, 400);
 
-    const upstream = await fetchUrl(safeUrl(target).toString());
-    let text = upstream.text();
-
-    if (target.toLowerCase().endsWith('.srt')) {
-      text = 'WEBVTT\n\n' + text.replace(
-        /(\d{2}:\d{2}:\d{2}),(\d{3})/g,
-        '$1.$2'
-      );
+    if (!target) {
+      return json({ error: 'Missing subtitle URL' }, 400);
     }
 
-    return new Response(request.method === 'HEAD' ? null : text, {
-      headers: { ...CORS, 'Content-Type': 'text/vtt; charset=utf-8' },
+    const upstream = await safeFetch(
+      safeUrl(target).toString()
+    );
+
+    const bytes = await readLimited(
+      upstream,
+      MAX_SUBTITLE_BYTES,
+      'Subtitle'
+    );
+
+    let subtitle = new TextDecoder().decode(bytes);
+
+    if (/\.srt(?:$|[?#])/i.test(target)) {
+      subtitle =
+        'WEBVTT\n\n' +
+        subtitle
+          .replace(/^\uFEFF/, '')
+          .replace(
+            /(\d{2}:\d{2}:\d{2}),(\d{3})/g,
+            '$1.$2'
+          );
+    }
+
+    if (!subtitle.trimStart().startsWith('WEBVTT')) {
+      subtitle = 'WEBVTT\n\n' + subtitle;
+    }
+
+    return new Response(isHead ? null : subtitle, {
+      status: 200,
+      headers: {
+        ...CORS,
+        'Content-Type': 'text/vtt; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
     });
   }
 
@@ -192,7 +439,10 @@ export default {
     try {
       return await handle(request);
     } catch (error) {
-      return json({ error: error.message || 'Internal server error' }, 500);
+      return json(
+        { error: error?.message || 'Internal server error' },
+        500
+      );
     }
   },
 };
