@@ -8,6 +8,8 @@ import {
   descramblePlaylist,
 } from './extractor.mjs';
 
+import { inspectFlixWasm } from './wasm-check.mjs';
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
@@ -143,7 +145,6 @@ function rewritePlaylist(playlist, baseUrl, request, pk) {
 
       if (!trimmed) return line;
 
-      // Rewrite URI attributes, including nested playlists.
       if (trimmed.startsWith('#') && /URI="([^"]+)"/i.test(trimmed)) {
         return trimmed.replace(/URI="([^"]+)"/gi, (_match, uri) => {
           const absolute = new URL(uri, baseUrl).toString();
@@ -252,6 +253,16 @@ async function handle(request) {
     }
 
     return json(await getFlixServers(id, episode));
+  }
+
+  if (path === '/api/wasm-check') {
+    const embed = q.get('embed');
+
+    if (!embed) {
+      return json({ error: 'Missing embed URL' }, 400);
+    }
+
+    return json(await inspectFlixWasm(embed));
   }
 
   if (path === '/api/resolve') {
