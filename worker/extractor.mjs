@@ -5,18 +5,111 @@ const FLIXCLOUD_SITE = 'https://flixcloud.cc';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36';
 
+const MAX_REDIRECTS = 5;
+const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
+
+function safePublicUrl(value) {
+  let url;
+
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('Invalid upstream URL');
+  }
+
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    !url.hostname
+  ) {
+    throw new Error('Only public HTTPS URLs are allowed');
+  }
+
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '::' ||
+    host === '::1' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^0\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+  ) {
+    throw new Error('Private network URLs are not allowed');
+  }
+
+  return url;
+}
+
 export async function fetchUrl(url, options = {}) {
-  const response = await fetch(url, {
-    method: options.method || 'GET',
-    headers: {
-      'User-Agent': UA,
-      ...(options.headers || {}),
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(15000),
+  let current = safePublicUrl(url);
+
+  const method = options.method || 'GET';
+  const headers = new Headers({
+    'User-Agent': UA,
+    ...(options.headers || {}),
   });
 
-  const buffer = new Uint8Array(await response.arrayBuffer());
+  const maxBytes = options.maxBytes || MAX_RESPONSE_BYTES;
+
+  let response;
+
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    response = await fetch(current.toString(), {
+      method,
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get('Location');
+
+      if (!location) break;
+
+      if (i === MAX_REDIRECTS) {
+        throw new Error('Too many upstream redirects');
+      }
+
+      current = safePublicUrl(
+        new URL(location, current).toString()
+      );
+
+      continue;
+    }
+
+    break;
+  }
+
+  if (!response) {
+    throw new Error('Upstream request failed');
+  }
+
+  const declaredLength = Number(
+    response.headers.get('Content-Length') || 0
+  );
+
+  if (declaredLength > maxBytes) {
+    throw new Error('Upstream response is too large');
+  }
+
+  const buffer = new Uint8Array(
+    await response.arrayBuffer()
+  );
+
+  if (buffer.byteLength > maxBytes) {
+    throw new Error('Upstream response is too large');
+  }
 
   return {
     status: response.status,
@@ -28,6 +121,10 @@ export async function fetchUrl(url, options = {}) {
 }
 
 function base64ToUint8(value) {
+  if (typeof value !== 'string' || !value.length) {
+    throw new Error('Invalid Base64 value');
+  }
+
   const binary = atob(value);
   return Uint8Array.from(binary, c => c.charCodeAt(0));
 }
@@ -36,7 +133,9 @@ function uint8ToBase64(bytes) {
   let binary = '';
 
   for (let i = 0; i < bytes.length; i += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    binary += String.fromCharCode(
+      ...bytes.subarray(i, i + 8192)
+    );
   }
 
   return btoa(binary);
@@ -79,7 +178,7 @@ async function deriveFields(seed) {
 }
 
 function extractFromContainer(obfData, fields) {
-  const container = obfData[fields.containerName];
+  const container = obfData?.[fields.containerName];
 
   if (!container) {
     throw new Error('Flixcloud container not found');
@@ -91,7 +190,7 @@ function extractFromContainer(obfData, fields) {
     throw new Error('Flixcloud encryption array not found');
   }
 
-  const obj = arr[0][fields.objectName];
+  const obj = arr[0]?.[fields.objectName];
 
   if (!obj) {
     throw new Error('Flixcloud encryption object not found');
@@ -125,6 +224,10 @@ function parseObjectLiteral(source) {
       if (c === quote) return result;
 
       if (c === '\\') {
+        if (i >= source.length) {
+          throw new Error('Invalid string escape');
+        }
+
         const next = source[i++];
 
         if (next === 'n') result += '\n';
@@ -134,6 +237,11 @@ function parseObjectLiteral(source) {
         else if (next === 'f') result += '\f';
         else if (next === 'u') {
           const code = source.slice(i, i + 4);
+
+          if (!/^[0-9a-fA-F]{4}$/.test(code)) {
+            throw new Error('Invalid Unicode escape');
+          }
+
           result += String.fromCharCode(parseInt(code, 16));
           i += 4;
         } else {
@@ -159,19 +267,34 @@ function parseObjectLiteral(source) {
     return source.slice(start, i);
   }
 
+  function number() {
+    const match = source.slice(i).match(
+      /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/
+    );
+
+    if (!match) return null;
+
+    i += match[0].length;
+    return Number(match[0]);
+  }
+
   function value(depth = 0) {
     if (depth > 80) {
       throw new Error('Payload nesting too deep');
     }
 
     skip();
+
     const c = source[i];
 
-    if (c === '"' || c === "'") return string();
+    if (c === '"' || c === "'") {
+      return string();
+    }
 
     if (c === '{') {
       i++;
-      const result = {};
+
+      const result = Object.create(null);
 
       while (true) {
         skip();
@@ -193,6 +316,7 @@ function parseObjectLiteral(source) {
         }
 
         result[key] = value(depth + 1);
+
         skip();
 
         if (source[i] === '}') {
@@ -205,11 +329,18 @@ function parseObjectLiteral(source) {
         }
 
         i++;
+        skip();
+
+        if (source[i] === '}') {
+          i++;
+          return result;
+        }
       }
     }
 
     if (c === '[') {
       i++;
+
       const result = [];
 
       while (true) {
@@ -221,6 +352,7 @@ function parseObjectLiteral(source) {
         }
 
         result.push(value(depth + 1));
+
         skip();
 
         if (source[i] === ']') {
@@ -233,23 +365,57 @@ function parseObjectLiteral(source) {
         }
 
         i++;
+        skip();
+
+        if (source[i] === ']') {
+          i++;
+          return result;
+        }
       }
     }
 
-    const word = identifier();
-
-    if (word === 'true') return true;
-    if (word === 'false') return false;
-    if (word === 'null' || word === 'undefined') return null;
-
-    if (/^-?\d+(\.\d+)?$/.test(word)) {
-      return Number(word);
+    if (source.startsWith('true', i)) {
+      i += 4;
+      return true;
     }
 
-    throw new Error(`Unsupported payload value: ${word}`);
+    if (source.startsWith('false', i)) {
+      i += 5;
+      return false;
+    }
+
+    if (source.startsWith('null', i)) {
+      i += 4;
+      return null;
+    }
+
+    if (source.startsWith('undefined', i)) {
+      i += 9;
+      return null;
+    }
+
+    const numeric = number();
+
+    if (numeric !== null) {
+      if (!Number.isFinite(numeric)) {
+        throw new Error('Invalid numeric value');
+      }
+
+      return numeric;
+    }
+
+    throw new Error('Unsupported value in Flixcloud payload');
   }
 
-  return value();
+  const result = value();
+
+  skip();
+
+  if (i !== source.length) {
+    throw new Error('Unexpected trailing data in Flixcloud payload');
+  }
+
+  return result;
 }
 
 function extractSveltePayload(html) {
@@ -272,16 +438,37 @@ async function executeWasm(
   seedHexPrefix
 ) {
   const wasmBytes = base64ToUint8(wPayloadBase64);
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+
+  const { instance } = await WebAssembly.instantiate(
+    wasmBytes,
+    {}
+  );
 
   const exports = instance.exports;
   const memory = exports.memory;
 
-  if (!memory) {
-    throw new Error('WASM memory export missing');
+  if (
+    !memory ||
+    typeof exports._s !== 'function' ||
+    typeof exports._r !== 'function' ||
+    typeof exports._c !== 'function'
+  ) {
+    throw new Error('Flixcloud WASM exports are incomplete');
+  }
+
+  if (
+    frag1Bytes.length !== frag2Bytes.length ||
+    frag1Bytes.length !== frag3Bytes.length
+  ) {
+    throw new Error('Flixcloud key fragments have different lengths');
   }
 
   const len = frag1Bytes.length;
+
+  if (!len || len > 65536) {
+    throw new Error('Invalid Flixcloud key fragment length');
+  }
+
   const offset1 = 1000;
   const offset2 = offset1 + len;
   const offset3 = offset2 + len;
@@ -290,7 +477,9 @@ async function executeWasm(
 
   if (memory.buffer.byteLength < required) {
     memory.grow(
-      Math.ceil((required - memory.buffer.byteLength) / 65536)
+      Math.ceil(
+        (required - memory.buffer.byteLength) / 65536
+      )
     );
   }
 
@@ -306,10 +495,21 @@ async function executeWasm(
   const derivedB = new Uint8Array(len);
 
   derivedB.set(
-    new Uint8Array(memory.buffer).subarray(offsetOut, offsetOut + len)
+    new Uint8Array(memory.buffer).subarray(
+      offsetOut,
+      offsetOut + len
+    )
   );
 
   const pkOffset = exports._c();
+
+  if (
+    !Number.isInteger(pkOffset) ||
+    pkOffset < 0 ||
+    pkOffset + 32 > memory.buffer.byteLength
+  ) {
+    throw new Error('Invalid Flixcloud playlist key offset');
+  }
 
   const pkBytes = new Uint8Array(memory.buffer).slice(
     pkOffset,
@@ -323,8 +523,15 @@ async function executeWasm(
   };
 }
 
-export function descramblePlaylist(encryptedTextOrBuffer, pkBase64) {
+export function descramblePlaylist(
+  encryptedTextOrBuffer,
+  pkBase64
+) {
   const pk = base64ToUint8(pkBase64);
+
+  if (!pk.length) {
+    throw new Error('Invalid playlist key');
+  }
 
   const str =
     typeof encryptedTextOrBuffer === 'string'
@@ -342,11 +549,17 @@ export function descramblePlaylist(encryptedTextOrBuffer, pkBase64) {
 }
 
 export async function searchAnime(query, page = 1, limit = 20) {
-  const offset = Math.max(0, (page - 1) * limit);
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)));
+  const offset = (safePage - 1) * safeLimit;
 
   const result = await fetchUrl(
-    `${REANIME_SITE}/api/v1/search?q=${encodeURIComponent(query)}&limit=${limit}&offset=${offset}`,
-    { headers: { Referer: `${REANIME_SITE}/` } }
+    `${REANIME_SITE}/api/v1/search?q=${encodeURIComponent(query)}&limit=${safeLimit}&offset=${offset}`,
+    {
+      headers: {
+        Referer: `${REANIME_SITE}/`,
+      },
+    }
   );
 
   if (result.status >= 400) {
@@ -359,7 +572,11 @@ export async function searchAnime(query, page = 1, limit = 20) {
 export async function getAnimeDetail(slug) {
   const result = await fetchUrl(
     `${REANIME_SITE}/api/v1/anime/${encodeURIComponent(slug)}`,
-    { headers: { Referer: `${REANIME_SITE}/` } }
+    {
+      headers: {
+        Referer: `${REANIME_SITE}/`,
+      },
+    }
   );
 
   if (result.status >= 400) {
@@ -372,7 +589,11 @@ export async function getAnimeDetail(slug) {
 export async function getAnimeEpisodes(slug) {
   const result = await fetchUrl(
     `${REANIME_SITE}/api/v1/anime/${encodeURIComponent(slug)}/episodes?limit=2000`,
-    { headers: { Referer: `${REANIME_SITE}/` } }
+    {
+      headers: {
+        Referer: `${REANIME_SITE}/`,
+      },
+    }
   );
 
   if (result.status >= 400) {
@@ -385,7 +606,11 @@ export async function getAnimeEpisodes(slug) {
 export async function getFlixServers(anilistId, episodeNumber) {
   const result = await fetchUrl(
     `${REANIME_SITE}/api/flix/${anilistId}/${episodeNumber}`,
-    { headers: { Referer: `${REANIME_SITE}/` } }
+    {
+      headers: {
+        Referer: `${REANIME_SITE}/`,
+      },
+    }
   );
 
   if (result.status >= 400) {
@@ -396,17 +621,20 @@ export async function getFlixServers(anilistId, episodeNumber) {
 }
 
 export async function resolveFlixEmbed(embedUrl) {
-  const embed = new URL(embedUrl);
+  const embed = safePublicUrl(embedUrl);
 
   if (
-    embed.protocol !== 'https:' ||
-    !['flixcloud.cc', 'www.flixcloud.cc'].includes(embed.hostname)
+    !['flixcloud.cc', 'www.flixcloud.cc'].includes(
+      embed.hostname.toLowerCase()
+    )
   ) {
     throw new Error('Invalid Flixcloud embed URL');
   }
 
-  const embedRes = await fetchUrl(embedUrl, {
-    headers: { Referer: `${REANIME_SITE}/` },
+  const embedRes = await fetchUrl(embed.toString(), {
+    headers: {
+      Referer: `${REANIME_SITE}/`,
+    },
   });
 
   if (embedRes.status >= 400) {
@@ -414,13 +642,21 @@ export async function resolveFlixEmbed(embedUrl) {
   }
 
   const payload = extractSveltePayload(embedRes.text());
-  const nData = payload.data;
+  const nData = payload?.data;
+
+  if (!nData || typeof nData !== 'object') {
+    throw new Error('Flixcloud data payload is invalid');
+  }
 
   const seed = nData.obfuscation_seed;
   const obfData = nData.obfuscated_crypto_data;
   const wPayload = nData.w_payload;
 
-  if (!seed || !obfData || !wPayload) {
+  if (
+    typeof seed !== 'string' ||
+    !obfData ||
+    typeof wPayload !== 'string'
+  ) {
     throw new Error('Flixcloud payload is missing required data');
   }
 
@@ -434,11 +670,11 @@ export async function resolveFlixEmbed(embedUrl) {
   const keyFrag2 = nData[fields.keyFrag2Field];
   const token = nData[fields.tokenField];
 
-  if (!keyFrag2 || typeof keyFrag2 !== 'string') {
+  if (typeof keyFrag2 !== 'string' || !keyFrag2) {
     throw new Error('Missing Flixcloud key fragment');
   }
 
-  if (!token || typeof token !== 'string') {
+  if (typeof token !== 'string' || !token) {
     throw new Error('Missing Flixcloud token');
   }
 
@@ -446,7 +682,7 @@ export async function resolveFlixEmbed(embedUrl) {
     `${FLIXCLOUD_SITE}/api/m3u8/${encodeURIComponent(token)}`,
     {
       headers: {
-        Referer: embedUrl,
+        Referer: embed.toString(),
         'X-Requested-With': 'XMLHttpRequest',
       },
     }
@@ -460,8 +696,13 @@ export async function resolveFlixEmbed(embedUrl) {
 
   const tokenData = tokenRes.json();
 
-  const vidHash = (await sha256Hex(token + 'vid')).substring(0, 10);
-  const keyHash = (await sha256Hex(token + 'key')).substring(0, 10);
+  const vidHash = (
+    await sha256Hex(token + 'vid')
+  ).substring(0, 10);
+
+  const keyHash = (
+    await sha256Hex(token + 'key')
+  ).substring(0, 10);
 
   const ciphertext = tokenData[vidHash];
   const keyFrag3 = tokenData[keyHash];
@@ -526,16 +767,17 @@ export async function resolveFlixEmbed(embedUrl) {
   );
 
   const streamUrl = new TextDecoder().decode(decrypted).trim();
-
-  if (new URL(streamUrl).protocol !== 'https:') {
-    throw new Error('Invalid decrypted stream URL');
-  }
+  const safeStreamUrl = safePublicUrl(streamUrl);
 
   return {
-    streamUrl,
+    streamUrl: safeStreamUrl.toString(),
     playlistKey: pkBase64,
-    subtitles: nData.subtitles || [],
-    chapters: nData.chapters || [],
+    subtitles: Array.isArray(nData.subtitles)
+      ? nData.subtitles
+      : [],
+    chapters: Array.isArray(nData.chapters)
+      ? nData.chapters
+      : [],
     intro: nData.intro_chapter || null,
     outro: nData.outro_chapter || null,
     videoTitle: nData.video_title || '',
