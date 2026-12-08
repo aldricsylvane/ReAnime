@@ -387,14 +387,16 @@ async function handle(request) {
       return json({ error: 'Missing subtitle URL' }, 400);
     }
 
-    if (/\.ass(?:$|[?#])|\.ssa(?:$|[?#])/i.test(target)) {
-      return json(
-        { error: 'ASS/SSA subtitles are not supported yet' },
-        415
-      );
-    }
+    const targetUrl = safeUrl(target);
 
-    const upstream = await safeFetch(safeUrl(target).toString());
+    const upstream = await safeFetch(targetUrl.toString(), {
+      headers: {
+        Referer: 'https://flixcloud.cc/',
+        Origin: 'https://flixcloud.cc',
+        Accept: 'text/vtt, text/plain, */*',
+      },
+    });
+
     const bytes = await readLimited(
       upstream,
       MAX_SUBTITLE_BYTES,
@@ -403,7 +405,21 @@ async function handle(request) {
 
     let subtitle = new TextDecoder().decode(bytes);
 
-    if (/\.srt(?:$|[?#])/i.test(target)) {
+    if (
+      /\.ass(?:$|[?#])|\.ssa(?:$|[?#])/i.test(target) ||
+      subtitle.includes('[Script Info]') ||
+      subtitle.includes('[Events]')
+    ) {
+      return json(
+        { error: 'ASS/SSA conversion is not available in this Worker yet' },
+        415
+      );
+    }
+
+    if (
+      /\.srt(?:$|[?#])/i.test(target) ||
+      /^\uFEFF?\s*\d+\r?\n\d{2}:\d{2}:\d{2},\d{3}/.test(subtitle)
+    ) {
       subtitle =
         'WEBVTT\n\n' +
         subtitle
