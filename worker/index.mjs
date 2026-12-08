@@ -192,6 +192,189 @@ async function readLimited(response, maxBytes, label) {
   return new Uint8Array(buffer);
 }
 
+// Convert ASS timestamps such as 0:01:23.45 to WebVTT timestamps.
+function assTimeToVtt(value) {
+  const match = String(value || '').trim().match(
+    /^(\d+):(\d{2}):(\d{2})[.](\d{1,2})$/
+  );
+
+  if (!match) return null;
+
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  const centiseconds = Number(match[4].padEnd(2, '0'));
+
+  if (
+    !Number.isFinite(hours) ||
+    minutes > 59 ||
+    seconds > 59
+  ) {
+    return null;
+  }
+
+  const milliseconds = centiseconds * 10;
+
+  return (
+    `${String(hours).padStart(2, '0')}:` +
+    `${String(minutes).padStart(2, '0')}:` +
+    `${String(seconds).padStart(2, '0')}.` +
+    `${String(milliseconds).padStart(3, '0')}`
+  );
+}
+
+// Convert ASS dialogue text into readable subtitle text.
+function cleanAssText(value) {
+  return String(value || '')
+    // Remove ASS override blocks.
+    .replace(/\{[^}]*\}/g, '')
+    // Convert ASS line breaks.
+    .replace(/\\[Nn]/g, '\n')
+    // Convert hard spaces.
+    .replace(/\\h/g, ' ')
+    // Remove remaining ASS formatting commands.
+    .replace(/\\[a-zA-Z]+\d*/g, '')
+    // Remove ASS drawing commands.
+    .replace(/<[^>]*>/g, '')
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .trim();
+}
+
+function splitAssDialogue(line, fieldCount) {
+  const values = [];
+  let remaining = line;
+
+  for (let i = 0; i < fieldCount - 1; i++) {
+    const comma = remaining.indexOf(',');
+
+    if (comma === -1) return null;
+
+    values.push(remaining.slice(0, comma).trim());
+    remaining = remaining.slice(comma + 1);
+  }
+
+  values.push(remaining.trim());
+
+  return values;
+}
+
+// Convert ASS/SSA subtitles to WebVTT.
+function convertAssToVtt(input) {
+  const source = String(input || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  const lines = source.split('\n');
+
+  let inEvents = false;
+  let format = [];
+  const cues = [];
+
+  for (const originalLine of lines) {
+    const line = originalLine.trim();
+
+    if (!line) continue;
+
+    if (/^\[Events\]$/i.test(line)) {
+      inEvents = true;
+      continue;
+    }
+
+    if (/^\[.+\]$/.test(line)) {
+      inEvents = false;
+      continue;
+    }
+
+    if (!inEvents) continue;
+
+    if (/^Format\s*:/i.test(line)) {
+      format = line
+        .slice(line.indexOf(':') + 1)
+        .split(',')
+        .map((field) => field.trim().toLowerCase());
+
+      continue;
+    }
+
+    if (!/^Dialogue\s*:/i.test(line)) continue;
+
+    const dialogue = line.slice(line.indexOf(':') + 1).trim();
+
+    const fields = format.length
+      ? format
+      : [
+          'layer',
+          'start',
+          'end',
+          'style',
+          'name',
+          'marginl',
+          'marginr',
+          'marginv',
+          'effect',
+          'text',
+        ];
+
+    const values = splitAssDialogue(dialogue, fields.length);
+
+    if (!values) continue;
+
+    const startIndex = fields.indexOf('start');
+    const endIndex = fields.indexOf('end');
+    const textIndex = fields.indexOf('text');
+
+    if (startIndex === -1 || endIndex === -1 || textIndex === -1) {
+      continue;
+    }
+
+    const start = assTimeToVtt(values[startIndex]);
+    const end = assTimeToVtt(values[endIndex]);
+    const text = cleanAssText(values[textIndex]);
+
+    if (!start || !end || !text) continue;
+
+    // Skip ASS vector drawing commands rather than displaying their data.
+    if (/\\p[1-9]/i.test(values[textIndex])) continue;
+
+    cues.push({
+      start,
+      end,
+      text,
+    });
+  }
+
+  if (!cues.length) {
+    throw new Error('ASS subtitle contains no readable dialogue cues');
+  }
+
+  return (
+    'WEBVTT\n\n' +
+    cues
+      .map((cue) => `${cue.start} --> ${cue.end}\n${cue.text}`)
+      .join('\n\n') +
+    '\n'
+  );
+}
+
+function isAssSubtitle(target, subtitle) {
+  let pathname = '';
+
+  try {
+    pathname = new URL(target).pathname;
+  } catch {
+    pathname = target;
+  }
+
+  return (
+    /\.ass$/i.test(pathname) ||
+    /\.ssa$/i.test(pathname) ||
+    /^\s*\[Script Info\]/i.test(subtitle) ||
+    /^\s*\[Events\]/im.test(subtitle)
+  );
+}
+
 async function handle(request) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -405,18 +588,10 @@ async function handle(request) {
 
     let subtitle = new TextDecoder().decode(bytes);
 
-    if (
-      /\.ass(?:$|[?#])|\.ssa(?:$|[?#])/i.test(target) ||
-      subtitle.includes('[Script Info]') ||
-      subtitle.includes('[Events]')
-    ) {
-      return json(
-        { error: 'ASS/SSA conversion is not available in this Worker yet' },
-        415
-      );
-    }
-
-    if (
+    // Convert ASS and SSA to WebVTT.
+    if (isAssSubtitle(target, subtitle)) {
+      subtitle = convertAssToVtt(subtitle);
+    } else if (
       /\.srt(?:$|[?#])/i.test(target) ||
       /^\uFEFF?\s*\d+\r?\n\d{2}:\d{2}:\d{2},\d{3}/.test(subtitle)
     ) {
@@ -432,7 +607,7 @@ async function handle(request) {
 
     if (!subtitle.trimStart().startsWith('WEBVTT')) {
       return json(
-        { error: 'Subtitle is not valid WebVTT or SRT' },
+        { error: 'Subtitle is not valid WebVTT, SRT, ASS or SSA' },
         415
       );
     }
