@@ -1,4 +1,3 @@
-
 import {
   searchAnime,
   getAnimeDetail,
@@ -7,6 +6,12 @@ import {
   resolveFlixEmbed,
   descramblePlaylist,
 } from './extractor.mjs';
+
+import {
+  getTopAnime,
+  getLatestAired,
+  getPopularAnime,
+} from './discovery.mjs';
 
 import { inspectFlixWasm } from './wasm-check.mjs';
 
@@ -391,6 +396,61 @@ async function handle(request) {
 
   if (path === '/health') {
     return json({ ok: true, service: 'reanimes-worker' });
+  }
+
+  // Discovery: daily, weekly, or monthly top anime.
+  if (path === '/api/top') {
+    const period = q.get('period') || 'week';
+    const limit = Number(q.get('limit') || 20);
+
+    if (!['day', 'week', 'month'].includes(period)) {
+      return json(
+        { error: 'Invalid period. Use day, week, or month.' },
+        400
+      );
+    }
+
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      return json(
+        { error: 'Invalid limit. Use a number from 1 to 50.' },
+        400
+      );
+    }
+
+    return json(await getTopAnime(period, limit));
+  }
+
+  // Discovery: latest aired anime.
+  if (path === '/api/latest-aired') {
+    const limit = Number(q.get('limit') || 20);
+
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      return json(
+        { error: 'Invalid limit. Use a number from 1 to 50.' },
+        400
+      );
+    }
+
+    return json(await getLatestAired(limit));
+  }
+
+  // Discovery: popular anime catalogue.
+  if (path === '/api/popular') {
+    const limit = Number(q.get('limit') || 20);
+    const offset = Number(q.get('offset') || 0);
+
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      return json(
+        { error: 'Invalid limit. Use a number from 1 to 50.' },
+        400
+      );
+    }
+
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      return json({ error: 'Invalid offset' }, 400);
+    }
+
+    return json(await getPopularAnime(limit, offset));
   }
 
   if (path === '/api/search') {
