@@ -1,3 +1,4 @@
+
 import { fetchUrl } from './extractor.mjs';
 
 const REANIME_SITE = 'https://reanime.to';
@@ -45,4 +46,9 @@ export async function getPopularAnime(limit = 20, offset = 0) {
   return requestJson(
     `/api/v1/search?sort=popularity_desc&limit=${safeLimit}&offset=${safeOffset}`
   );
+}
+
+// Discovery: weekly airing schedule.
+export async function getScheduleAnime() {
+  return requestJson('/api/schedule');
 }

@@ -1,3 +1,4 @@
+
 import {
   searchAnime,
   getAnimeDetail,
@@ -11,6 +12,7 @@ import {
   getTopAnime,
   getLatestAired,
   getPopularAnime,
+  getScheduleAnime,
 } from './discovery.mjs';
 
 import { inspectFlixWasm } from './wasm-check.mjs';
@@ -200,7 +202,7 @@ async function readLimited(response, maxBytes, label) {
 // Convert ASS timestamps such as 0:01:23.45 to WebVTT timestamps.
 function assTimeToVtt(value) {
   const match = String(value || '').trim().match(
-    /^(\d+):(\d{2}):(\d{2})[.](\d{1,2})$/
+    /^(\d+):(\d{2}):(\d{2})\.(\d{1,2})$/
   );
 
   if (!match) return null;
@@ -451,6 +453,11 @@ async function handle(request) {
     }
 
     return json(await getPopularAnime(limit, offset));
+  }
+
+  // Discovery: upcoming anime / weekly airing schedule.
+  if (path === '/api/schedule') {
+    return json(await getScheduleAnime());
   }
 
   if (path === '/api/search') {
