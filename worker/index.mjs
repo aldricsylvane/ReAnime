@@ -12,7 +12,6 @@ import {
   getTopAnime,
   getLatestAired,
   getPopularAnime,
-  getScheduleAnime,
 } from './discovery.mjs';
 
 import { inspectFlixWasm } from './wasm-check.mjs';
@@ -233,15 +232,10 @@ function assTimeToVtt(value) {
 // Convert ASS dialogue text into readable subtitle text.
 function cleanAssText(value) {
   return String(value || '')
-    // Remove ASS override blocks.
     .replace(/\{[^}]*\}/g, '')
-    // Convert ASS line breaks.
     .replace(/\\[Nn]/g, '\n')
-    // Convert hard spaces.
     .replace(/\\h/g, ' ')
-    // Remove remaining ASS formatting commands.
     .replace(/\\[a-zA-Z]+\d*/g, '')
-    // Remove ASS drawing commands.
     .replace(/<[^>]*>/g, '')
     .replace(/\r/g, '')
     .replace(/[ \t]+\n/g, '\n')
@@ -342,7 +336,6 @@ function convertAssToVtt(input) {
 
     if (!start || !end || !text) continue;
 
-    // Skip ASS vector drawing commands rather than displaying their data.
     if (/\\p[1-9]/i.test(values[textIndex])) continue;
 
     cues.push({
@@ -453,11 +446,6 @@ async function handle(request) {
     }
 
     return json(await getPopularAnime(limit, offset));
-  }
-
-  // Discovery: upcoming anime / weekly airing schedule.
-  if (path === '/api/schedule') {
-    return json(await getScheduleAnime());
   }
 
   if (path === '/api/search') {
